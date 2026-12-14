@@ -1,0 +1,178 @@
+<!--
+  license_panel.html — paste this ONE block into frontend/index.html, as the
+  last thing before the closing body tag. Nothing else in index.html changes.
+
+  It polls /api/license, covers the screen when the platform is unlicensed or
+  expired, and shows a slim banner when the license is close to expiry or in
+  its grace period. It does not touch your api() helper: every other /api/*
+  call is already blocked by the backend, which is what the panel explains.
+-->
+
+<style>
+#licx-wrap, #licx-bar { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+#licx-wrap {
+  position: fixed; inset: 0; z-index: 10000; display: none;
+  background: rgba(15, 23, 42, .55); backdrop-filter: blur(3px);
+  align-items: center; justify-content: center; padding: 24px;
+}
+#licx-wrap.show { display: flex; }
+#licx-card {
+  background: #fff; color: #0f172a; width: 560px; max-width: 100%;
+  border-radius: 12px; padding: 28px 30px; box-shadow: 0 20px 60px rgba(0,0,0,.3);
+}
+#licx-card h2 { margin: 0 0 4px; font-size: 19px; }
+#licx-sub { color: #64748b; font-size: 13px; margin-bottom: 18px; }
+#licx-msg {
+  background: #fef2f2; border: 1px solid #fecaca; color: #b91c1c;
+  border-radius: 8px; padding: 11px 13px; font-size: 13px; line-height: 1.5;
+  margin-bottom: 18px;
+}
+#licx-key {
+  width: 100%; min-height: 92px; resize: vertical; box-sizing: border-box;
+  font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 11px;
+  line-height: 1.5; padding: 10px 12px; border: 1px solid #cbd5e1;
+  border-radius: 8px; word-break: break-all;
+}
+#licx-card label { display: block; font-size: 12px; font-weight: 600; margin-bottom: 6px; }
+#licx-hint { font-size: 11.5px; color: #64748b; line-height: 1.6; margin-top: 10px; }
+#licx-hint code { background: #f1f5f9; padding: 1px 5px; border-radius: 4px; }
+#licx-go {
+  margin-top: 16px; background: #2563eb; color: #fff; border: 0;
+  padding: 10px 20px; border-radius: 8px; font-size: 14px; font-weight: 600;
+  cursor: pointer;
+}
+#licx-go:disabled { opacity: .5; cursor: default; }
+#licx-err { color: #b91c1c; font-size: 12.5px; margin-top: 10px; min-height: 16px; }
+#licx-bar {
+  position: fixed; top: 0; left: 0; right: 0; z-index: 9999; display: none;
+  padding: 7px 16px; font-size: 12.5px; text-align: center;
+  background: #fffbeb; color: #92400e; border-bottom: 1px solid #fde68a;
+}
+#licx-bar.show { display: block; }
+#licx-bar.grace { background: #fef2f2; color: #b91c1c; border-bottom-color: #fecaca; }
+</style>
+
+<div id="licx-bar"></div>
+
+<div id="licx-wrap">
+  <div id="licx-card">
+    <h2>License required</h2>
+    <div id="licx-sub">RNA-seq Pipeline — <span id="licx-build"></span></div>
+    <div id="licx-msg"></div>
+
+    <label for="licx-key">Paste your license key</label>
+    <textarea id="licx-key" placeholder="NXG1.eyJ2Ijox…" spellcheck="false"></textarea>
+    <button id="licx-go" onclick="licxActivate()">Activate</button>
+    <div id="licx-err"></div>
+
+    <div id="licx-hint">
+      Or copy the <code>.lic</code> file you were sent to
+      <code id="licx-path">/data/license/license.lic</code> — on this host that is
+      the <code>license</code> folder inside your data directory. It is picked up
+      within a minute; no restart needed.
+    </div>
+  </div>
+</div>
+
+<script>
+// ── Licensing panel ──────────────────────────────────────────────────────────
+// Polls /api/license, which the backend keeps open in every state so the UI can
+// explain itself instead of showing a wall of failed requests.
+
+// Assume blocked until the first status says otherwise: the page's own startup
+// calls fire before that answer arrives, and their 402s are expected noise.
+let licxBlocked = true;
+
+async function licxRefresh() {
+  let s;
+  try {
+    const r = await fetch('/api/license');
+    if (r.status === 404) {
+      // The page has the panel but the backend has no licensing endpoint.
+      // Say so plainly instead of asking for a key no key can satisfy.
+      return licxFail('This build has no licensing endpoint (HTTP 404). '
+        + 'licensing.install(app) is not running in the backend — add it to app.py, '
+        + 'copy licensing.py into backend/, then rebuild the image.', true);
+    }
+    s = await r.json();
+    if (!s || typeof s.state === 'undefined') {
+      return licxFail('Unexpected answer from /api/license — this build does not '
+        + 'look like a licensed backend.', true);
+    }
+  } catch (e) {
+    return;                       // backend down or mid-restart: leave the UI alone
+  }
+
+  const wrap = document.getElementById('licx-wrap');
+  const bar  = document.getElementById('licx-bar');
+  document.getElementById('licx-build').textContent = s.build || '';
+  if (s.license_file) document.getElementById('licx-path').textContent = s.license_file;
+
+  licxBlocked = !s.ok;
+  if (!s.ok) {
+    document.getElementById('licx-msg').textContent = s.message || 'A valid license is required.';
+    wrap.classList.add('show');
+    bar.classList.remove('show');
+    return;
+  }
+
+  wrap.classList.remove('show');
+  const warn = s.state === 'grace' ||
+               (s.days_left !== null && s.days_left !== undefined && s.days_left <= 30);
+  bar.classList.toggle('show', warn);
+  bar.classList.toggle('grace', s.state === 'grace');
+  bar.textContent = warn ? s.message : '';
+}
+
+// A setup problem, not a licensing problem: show it, and hide the key box,
+// because no key the customer pastes can fix a backend that cannot check one.
+function licxFail(msg, setup) {
+  licxBlocked = true;
+  document.getElementById('licx-msg').textContent = msg;
+  document.getElementById('licx-wrap').classList.add('show');
+  document.getElementById('licx-bar').classList.remove('show');
+  for (const id of ['licx-key', 'licx-go', 'licx-hint']) {
+    const el = document.getElementById(id);
+    if (el) el.style.display = setup ? 'none' : '';
+  }
+  const lbl = document.querySelector('#licx-card label');
+  if (lbl) lbl.style.display = setup ? 'none' : '';
+}
+
+async function licxActivate() {
+  const btn = document.getElementById('licx-go');
+  const err = document.getElementById('licx-err');
+  const key = document.getElementById('licx-key').value.trim();
+  if (!key) { err.textContent = 'Paste the key first.'; return; }
+
+  btn.disabled = true;
+  err.textContent = '';
+  try {
+    const r = await fetch('/api/license/activate', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({key}),
+    });
+    const j = await r.json().catch(() => ({detail: r.statusText}));
+    if (!r.ok) throw new Error(j.detail || r.statusText);
+    location.reload();            // everything was 402 until now — start clean
+  } catch (e) {
+    err.textContent = e.message;
+    btn.disabled = false;
+  }
+}
+
+licxRefresh();
+setInterval(licxRefresh, 60000);
+
+// While the panel is up, every other /api/* call is answered with 402 and your
+// api() helper rejects. Those rejections are expected and already explained by
+// the panel, so keep them out of the console. Once licensed, errors surface
+// normally again.
+window.addEventListener('unhandledrejection', ev => {
+  if (licxBlocked) ev.preventDefault();
+});
+window.addEventListener('error', ev => {
+  if (licxBlocked && ev.message && /\b402\b|license/i.test(ev.message)) ev.preventDefault();
+});
+</script>
