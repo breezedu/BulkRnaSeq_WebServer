@@ -1,0 +1,148 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# RNA-seq Pipeline - Docker Compose — v28
+# D: Drive configuration (4TB SSD)
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# Host directory layout:
+#   D:\WebUI\RnaSeq_WebApp_v28\      <- app source code (this repo)
+#   D:\WebUI\RnaSeq_Local\           <- all project data (FASTQs, outputs, metadata)
+#   D:\WebUI\RnaSeq_GenomeReference\ <- STAR index, Salmon index, GTF, FASTA
+#
+# Container path layout:
+#   /data  <- D:\WebUI\RnaSeq_Local           (all project data — read/write)
+#   /ref   <- D:\WebUI\RnaSeq_GenomeReference  (genome reference — read only)
+#
+# NOTE: Windows paths with drive letters produce three colons when combined with
+# the :ro suffix (e.g. D:/path:/ref:ro). Docker cannot parse this unambiguously.
+# All read-only mounts use long-form syntax with read_only: true instead.
+#
+# Port: host 8800 -> container 8800
+# ═══════════════════════════════════════════════════════════════════════════════
+
+services:
+
+  # ── Main service: Web UI + Pipeline Runner ─────────────────────────────────
+  rnaseq:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: rnaseq-pipeline-v28
+    container_name: rnaseq-pipeline-v28
+    ports:
+      - "0.0.0.0:8800:8800"
+    volumes:
+      # All project data — FASTQs, outputs, metadata, projects.json
+      - type: bind
+        source: D:/WebUI/RnaSeq_Local
+        target: /data
+
+      # DESeq2 job queue — Docker named volume (fast local disk, no SMB)
+      - deseq2_jobs:/data/deseq2_jobs
+
+      # Genome reference — read only
+      # Long-form syntax avoids the D:/path:/ref:ro three-colon parsing bug on Windows
+      - type: bind
+        source: D:/WebUI/RnaSeq_GenomeReference
+        target: /ref
+        read_only: true
+
+      # App source — mounted so edits take effect without rebuilding the image
+      - type: bind
+        source: D:/WebUI/RnaSeq_WebApp_v28/frontend
+        target: /app/frontend
+      - type: bind
+        source: D:/WebUI/RnaSeq_WebApp_v28/backend
+        target: /app/backend
+      - type: bind
+        source: D:/WebUI/RnaSeq_WebApp_v28/pipeline
+        target: /pipeline
+
+    environment:
+      - NXF_HOME=/pipeline/.nextflow
+      - NXF_TEMP=/tmp
+      - STAR_INDEX=/ref/star_index
+      - GTF_FILE=/ref/gencode.v44.annotation.gtf
+    shm_size: '4g'
+    mem_limit: 62g
+    mem_reservation: 16g
+    restart: unless-stopped
+
+
+  # ── DESeq2 sidecar service ─────────────────────────────────────────────────
+  # Runs R/DESeq2 jobs via a file-based job queue in /data/deseq2_jobs/.
+  # Shares the same /data and /ref mounts — paths are identical in both containers.
+  deseq2:
+    build:
+      context: ./deseq2
+      dockerfile: Dockerfile
+    image: rnaseq-deseq2
+    container_name: rnaseq-deseq2
+    restart: unless-stopped
+    volumes:
+      - type: bind
+        source: D:/WebUI/RnaSeq_Local
+        target: /data
+      - deseq2_jobs:/data/deseq2_jobs
+      - type: bind
+        source: D:/WebUI/RnaSeq_GenomeReference
+        target: /ref
+        read_only: true
+
+
+  # ── Utility: Build STAR Index (one-time) ──────────────────────────────────
+  # Run with: docker compose --profile tools run star-index
+  star-index:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: rnaseq-star-index
+    volumes:
+      - type: bind
+        source: D:/WebUI/RnaSeq_GenomeReference
+        target: /ref
+    entrypoint: [""]
+    command: >
+      bash -c "echo 'Building STAR index...';
+      mkdir -p /ref/star_index;
+      STAR --runThreadN 16 --runMode genomeGenerate
+      --genomeDir /ref/star_index
+      --genomeFastaFiles /ref/GRCh38.primary_assembly.genome.fa
+      --sjdbGTFfile /ref/gencode.v44.annotation.gtf
+      --sjdbOverhang 100;
+      echo 'STAR index build complete!'"
+    shm_size: '4g'
+    mem_limit: 48g
+    profiles:
+      - tools
+
+
+  # ── Utility: Build Salmon Index (one-time) ────────────────────────────────
+  # Run with: docker compose --profile tools run salmon-index
+  salmon-index:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: rnaseq-salmon-index
+    volumes:
+      - type: bind
+        source: D:/WebUI/RnaSeq_GenomeReference
+        target: /ref
+    entrypoint: [""]
+    command: >
+      bash -c "echo 'Building Salmon index...';
+      salmon index
+      -t /ref/gencode.v44.transcripts.fa.gz
+      -i /ref/salmon_index
+      --gencode
+      -p 16;
+      echo 'Salmon index complete!'"
+    mem_limit: 16g
+    profiles:
+      - tools
+
+
+# ── Named volumes ──────────────────────────────────────────────────────────────
+# deseq2_jobs: ephemeral *.job / *.done / *.failed handoff files between
+# the rnaseq and deseq2 containers. Docker manages this locally.
+volumes:
+  deseq2_jobs:
